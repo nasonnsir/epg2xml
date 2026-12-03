@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from typing import List
+from urllib.parse import quote_plus
 
 from epg2xml.providers import EPGProgram, EPGProvider, no_endtime
 from epg2xml.utils import ParserBeautifulSoup as BeautifulSoup
@@ -18,7 +19,7 @@ class DAUM(EPGProvider):
     """
 
     referer = None
-    search_url = "https://search.daum.net/search?DA=B3T&w=tot&rtmaxcoll=B3T&q={} 편성표"
+    search_url = "https://search.daum.net/search?DA=B3T&w=tot&rtmaxcoll=B3T&q={}"
     title_regex = r"^(?P<title>.*?)\s?([\<\(]?(?P<part>\d{1})부[\>\)]?)?\s?(<(?P<subname1>.*)>)?\s?((?P<epnum>\d+)회)?\s?(<(?P<subname2>.*)>)?$"
 
     def get_svc_channels(self) -> List[dict]:
@@ -26,7 +27,7 @@ class DAUM(EPGProvider):
         channelsel1 = '#channelNaviLayer > div[class^="layer_tv layer_all"] ul > li'
         channelsel2 = 'div[class="wrap_sub"] > span > a'
         for c in CH_CATE:
-            url = self.search_url.format(c)
+            url = self.search_url.format(quote_plus(f"{c} 편성표"))
             data = self.request(url)
             soup = BeautifulSoup(data)
             if not soup.find_all(attrs={"disp-attr": "B3T"}):
@@ -49,7 +50,8 @@ class DAUM(EPGProvider):
     def get_programs(self) -> None:
         for idx, _ch in enumerate(self.req_channels):
             self.log.info("%03d/%03d %s", idx + 1, len(self.req_channels), _ch)
-            url = self.search_url.format(_ch.svcid)
+            query = _ch.svcid.replace("홈&쇼핑", "홈앤쇼핑")
+            url = self.search_url.format(quote_plus(f"{query} 편성표"))
             data = self.request(url)
             try:
                 _epgs = self.__epgs_of_days(_ch.id, data)
@@ -70,7 +72,7 @@ class DAUM(EPGProvider):
 
         # 연도 추정
         currdate = datetime.now()  # 언제나 basedate보다 미래
-        basedate = datetime.strptime(days[0].text.strip(), "%m.%d").replace(year=currdate.year)
+        basedate = datetime.strptime(f"{currdate.year} {days[0].text.strip()}", "%Y %m.%d")
         if (basedate - currdate).days > 0:
             basedate = basedate.replace(year=basedate.year - 1)
 
@@ -87,8 +89,9 @@ class DAUM(EPGProvider):
                     for atag in dl.select("dd > a"):
                         _epg.title = atag.text.strip()
                     for span in dl.select("dd > span"):
-                        class_val = " ".join(span["class"])
+                        class_val = " ".join(span.get("class", []))
                         if class_val == "":
+                            # Daum may render unlinked program names without a class.
                             _epg.title = span.text.strip()
                         elif "ico_re" in class_val:
                             _epg.rebroadcast = True
@@ -97,12 +100,21 @@ class DAUM(EPGProvider):
                         else:
                             # ico_live ico_hd ico_subtitle ico_hand ico_uhd ico_talk ico_st
                             _epg.add_extra(span.text)
-                    if m := self.title_regex.search(_epg.title):
-                        _epg.title = m.group("title")
-                        _epg.part_num = m.group("part")
-                        _epg.ep_num = m.group("epnum")
-                        _epg.title_sub = m.group("subname2") or m.group("subname1")
-                        if _epg.part_num:
-                            _epg.title += f" {_epg.part_num}부"
+                    # This is an empty schedule slot, not a program.
+                    if _epg.title.startswith("방송 시간이 아닙니다"):
+                        continue
+                    raw_title = _epg.title
+                    if m := self.title_regex.search(raw_title):
+                        parsed_title = (m.group("title") or "").strip()
+                        if parsed_title:
+                            _epg.title = parsed_title
+                            _epg.part_num = m.group("part")
+                            _epg.ep_num = m.group("epnum")
+                            _epg.title_sub = m.group("subname2") or m.group("subname1")
+                            if _epg.part_num:
+                                _epg.title += f" {_epg.part_num}부"
+                        else:
+                            # Keep the source title when the regex consumes it as a subtitle.
+                            _epg.title = raw_title
                     _epgs.append(_epg)
         return _epgs
